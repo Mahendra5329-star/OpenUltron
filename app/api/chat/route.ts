@@ -19,38 +19,33 @@ export async function POST(req: NextRequest) {
   }
 
   const { messages } = (await req.json()) as { messages: Msg[] };
-  const models = [
-    process.env.GEMINI_MODEL || "gemini-3.8-flash",
-    process.env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash-lite",
-  ].filter((m, i, a) => a.indexOf(m) === i);
+  const model = process.env.GEMINI_MODEL || "gemini-3.8-flash";
 
   const contents = messages.slice(-20).map((m) => ({
     role: m.role === "user" ? "user" : "model",
     parts: [{ text: m.text }],
   }));
 
-  // Free tier: try Flash first, fall back to Flash-Lite on rate limit / overload.
-  let res: Response | null = null;
-  for (const model of models) {
-    res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: SYSTEM }] },
-          contents,
-        }),
-      }
-    );
-    if (res.ok) break;
-    if (![404, 429, 500, 503].includes(res.status)) break;
-  }
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: SYSTEM }] },
+        contents,
+        generationConfig: {
+          maxOutputTokens: 300,
+          thinkingConfig: { thinkingLevel: process.env.GEMINI_THINKING || "low" },
+        },
+      }),
+    }
+  );
 
-  if (!res || !res.ok) {
-    const detail = res ? await res.text() : "no response";
+  if (!res.ok) {
+    const detail = await res.text();
     return NextResponse.json(
-      { error: `Gemini ${res?.status ?? ""}: ${detail.slice(0, 300)}` },
+      { error: `Gemini ${res.status}: ${detail.slice(0, 300)}` },
       { status: 502 }
     );
   }
@@ -60,4 +55,4 @@ export async function POST(req: NextRequest) {
   const reply = parts.map((p) => p.text ?? "").join("").trim();
 
   return NextResponse.json({ reply: reply || "I have nothing to say." });
-}
+      }
