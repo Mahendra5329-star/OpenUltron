@@ -117,7 +117,7 @@ async function geminiTTS(text: string, key: string): Promise<Buffer> {
   const inline = parts.find((p) => p.inlineData?.data)?.inlineData;
   if (!inline?.data) throw new Error("Gemini TTS returned no audio.");
 
-  let audio = Buffer.from(inline.data, "base64");
+  let audio: Buffer = Buffer.from(inline.data, "base64");
   if (audio.subarray(0, 4).toString("ascii") !== "RIFF") {
     const rate = Number(/rate=(\d+)/.exec((inline.mimeType || "").toLowerCase())?.[1]) || 24000;
     audio = makeWav(audio, rate);
@@ -158,4 +158,4 @@ export async function POST(req: NextRequest) {
     }
   }
   return NextResponse.json({ error: errors.join(" | ") || "Speech failed." }, { status: 502 });
-}
+          }
