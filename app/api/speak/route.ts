@@ -3,101 +3,159 @@ import { NextRequest, NextResponse } from "next/server";
 export const runtime = "nodejs";
 
 const STYLE = "calm, confident, slightly commanding";
+const GROQ_CHUNK = 190; // Orpheus accepts short inputs per request
 
-// Wrap raw 16-bit PCM (24 kHz, mono) in a WAV header, in case Gemini returns headerless audio.
-function pcmToWav(pcm: Buffer, sampleRate = 24000): Buffer {
-  const header = Buffer.alloc(44);
-  header.write("RIFF", 0);
-  header.writeUInt32LE(36 + pcm.length, 4);
-  header.write("WAVE", 8);
-  header.write("fmt ", 12);
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20); // PCM
-  header.writeUInt16LE(1, 22); // mono
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(sampleRate * 2, 28);
-  header.writeUInt16LE(2, 32);
-  header.writeUInt16LE(16, 34);
-  header.write("data", 36);
-  header.writeUInt32LE(pcm.length, 40);
-  return Buffer.concat([header, pcm]);
+/* ---------- WAV helpers ---------- */
+function makeWav(pcm: Buffer, sampleRate = 24000, channels = 1, bits = 16): Buffer {
+  const h = Buffer.alloc(44);
+  h.write("RIFF", 0);
+  h.writeUInt32LE(36 + pcm.length, 4);
+  h.write("WAVE", 8);
+  h.write("fmt ", 12);
+  h.writeUInt32LE(16, 16);
+  h.writeUInt16LE(1, 20);
+  h.writeUInt16LE(channels, 22);
+  h.writeUInt32LE(sampleRate, 24);
+  h.writeUInt32LE((sampleRate * channels * bits) / 8, 28);
+  h.writeUInt16LE((channels * bits) / 8, 32);
+  h.writeUInt16LE(bits, 34);
+  h.write("data", 36);
+  h.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([h, pcm]);
 }
 
-async function callGemini(url: string, key: string, body: unknown) {
-  return fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-    body: JSON.stringify(body),
+// Pull raw PCM + format out of a WAV file (tolerates streaming-style headers).
+function parseWav(buf: Buffer) {
+  const sampleRate = buf.readUInt32LE(24);
+  const channels = buf.readUInt16LE(22);
+  const bits = buf.readUInt16LE(34);
+  const idx = buf.indexOf("data", 12, "ascii");
+  const start = idx >= 0 ? idx + 8 : 44;
+  return { pcm: buf.subarray(start), sampleRate, channels, bits };
+}
+
+function wavResponse(wav: Buffer) {
+  return new Response(new Uint8Array(wav), {
+    headers: { "Content-Type": "audio/wav", "Cache-Control": "no-store" },
   });
 }
 
-export async function POST(req: NextRequest) {
-  const key = process.env.GEMINI_KEY;
-  if (!key) {
-    return NextResponse.json({ error: "GEMINI_KEY is missing on the server." }, { status: 500 });
+/* ---------- Text chunking for Groq ---------- */
+function chunkText(text: string, max = GROQ_CHUNK): string[] {
+  const sentences = text.match(/[^.!?\n]+[.!?]*\s*/g) ?? [text];
+  const chunks: string[] = [];
+  let cur = "";
+  for (const s of sentences) {
+    if ((cur + s).length > max && cur) {
+      chunks.push(cur.trim());
+      cur = "";
+    }
+    if (s.length > max) {
+      for (let i = 0; i < s.length; i += max) chunks.push(s.slice(i, i + max).trim());
+    } else {
+      cur += s;
+    }
   }
+  if (cur.trim()) chunks.push(cur.trim());
+  return chunks.slice(0, 4); // keep latency and quota sane
+}
 
-  const { text } = (await req.json()) as { text: string };
-  const clean = (text || "").slice(0, 1000);
-  if (!clean.trim()) {
-    return NextResponse.json({ error: "No text to speak." }, { status: 400 });
-  }
+/* ---------- Groq TTS (primary, English) ---------- */
+async function groqTTS(text: string, key: string): Promise<Buffer> {
+  const model = process.env.GROQ_TTS_MODEL || "canopylabs/orpheus-v1-english";
+  const voice = process.env.GROQ_VOICE || "troy";
+  const parts = chunkText(text);
 
+  const wavs = await Promise.all(
+    parts.map(async (input) => {
+      const res = await fetch("https://api.groq.com/openai/v1/audio/speech", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+        body: JSON.stringify({ model, input, voice, response_format: "wav" }),
+      });
+      if (!res.ok) throw new Error(`Groq TTS ${res.status}: ${(await res.text()).slice(0, 300)}`);
+      return Buffer.from(await res.arrayBuffer());
+    })
+  );
+
+  if (wavs.length === 1) return wavs[0];
+  const first = parseWav(wavs[0]);
+  const pcm = Buffer.concat(wavs.map((w) => parseWav(w).pcm));
+  return makeWav(pcm, first.sampleRate, first.channels, first.bits);
+}
+
+/* ---------- Gemini TTS (backup, also used for Hindi) ---------- */
+async function geminiTTS(text: string, key: string): Promise<Buffer> {
   const model = process.env.GEMINI_TTS_MODEL || "gemini-3.8-flash-lite-tts";
   const voice = process.env.GEMINI_VOICE || "Orus";
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+  const call = (body: unknown) =>
+    fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify(body),
+    });
 
-  // Current Gemini 3.8 TTS schema.
-  const bodyNew = {
-    contents: [
-      { role: "user", parts: [{ text: clean, speechMetadata: { style: STYLE } }] },
-    ],
-    generationConfig: {
-      responseModalities: ["AUDIO"],
-      speechConfig: { voiceConfig: { voice } },
-    },
-  };
-
-  // Older schema, used only as a fallback if the new one is rejected.
-  const bodyLegacy = {
-    contents: [{ role: "user", parts: [{ text: clean }] }],
-    generationConfig: {
-      responseModalities: ["AUDIO"],
-      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } },
-    },
-  };
-
-  let res = await callGemini(url, key, bodyNew);
+  let res = await call({
+    contents: [{ role: "user", parts: [{ text, speechMetadata: { style: STYLE } }] }],
+    generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { voice } } },
+  });
   if (res.status === 400) {
-    res = await callGemini(url, key, bodyLegacy);
+    res = await call({
+      contents: [{ role: "user", parts: [{ text }] }],
+      generationConfig: {
+        responseModalities: ["AUDIO"],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } },
+      },
+    });
   }
-
-  if (!res.ok) {
-    const detail = await res.text();
-    return NextResponse.json(
-      { error: `Gemini TTS ${res.status}: ${detail.slice(0, 300)}` },
-      { status: 502 }
-    );
-  }
+  if (!res.ok) throw new Error(`Gemini TTS ${res.status}: ${(await res.text()).slice(0, 300)}`);
 
   const data = await res.json();
   const parts: { inlineData?: { data?: string; mimeType?: string } }[] =
     data?.candidates?.[0]?.content?.parts ?? [];
   const inline = parts.find((p) => p.inlineData?.data)?.inlineData;
+  if (!inline?.data) throw new Error("Gemini TTS returned no audio.");
 
-  if (!inline?.data) {
-    return NextResponse.json({ error: "Gemini TTS returned no audio." }, { status: 502 });
+  let audio = Buffer.from(inline.data, "base64");
+  if (audio.subarray(0, 4).toString("ascii") !== "RIFF") {
+    const rate = Number(/rate=(\d+)/.exec((inline.mimeType || "").toLowerCase())?.[1]) || 24000;
+    audio = makeWav(audio, rate);
+  }
+  return audio;
+}
+
+/* ---------- Route ---------- */
+export async function POST(req: NextRequest) {
+  const groqKey = process.env.GROQ_KEY;
+  const geminiKey = process.env.GEMINI_KEY;
+  if (!groqKey && !geminiKey) {
+    return NextResponse.json({ error: "Set GROQ_KEY (and/or GEMINI_KEY)." }, { status: 500 });
   }
 
-  let audio: Buffer = Buffer.from(inline.data, "base64");
-  const mime = (inline.mimeType || "").toLowerCase();
-  const isWav = audio.subarray(0, 4).toString("ascii") === "RIFF";
-  if (!isWav) {
-    const rate = Number(/rate=(\d+)/.exec(mime)?.[1]) || 24000;
-    audio = pcmToWav(audio, rate);
+  const { text } = (await req.json()) as { text: string };
+  const clean = (text || "").slice(0, 700);
+  if (!clean.trim()) {
+    return NextResponse.json({ error: "No text to speak." }, { status: 400 });
   }
 
-  return new Response(new Uint8Array(audio), {
-    headers: { "Content-Type": "audio/wav", "Cache-Control": "no-store" },
-  });
+  // Groq's Orpheus voices are English-only; send Hindi (Devanagari) to Gemini.
+  const hasHindi = /[\u0900-\u097F]/.test(clean);
+  const errors: string[] = [];
+
+  if (groqKey && !hasHindi) {
+    try {
+      return wavResponse(await groqTTS(clean, groqKey));
+    } catch (e) {
+      errors.push(e instanceof Error ? e.message : "Groq TTS failed.");
+    }
+  }
+  if (geminiKey) {
+    try {
+      return wavResponse(await geminiTTS(clean, geminiKey));
+    } catch (e) {
+      errors.push(e instanceof Error ? e.message : "Gemini TTS failed.");
+    }
+  }
+  return NextResponse.json({ error: errors.join(" | ") || "Speech failed." }, { status: 502 });
 }
